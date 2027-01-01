@@ -689,7 +689,7 @@ test("active directory filters can be reset while results remain", async ({
   await expect(
     page.getByRole("button", { name: "All", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
-  await expect(titles(page)).toHaveCount(11);
+  await expect(titles(page)).toHaveCount(labCount);
   await expect(reset).toHaveCount(0);
 });
 
