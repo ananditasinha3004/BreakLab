@@ -10,7 +10,7 @@ To give up an open issue, post `/unassign` on its own and wait for confirmation.
 
 Check [open issues](https://github.com/d1vyom/BreakLab/issues) and [active pull requests](https://github.com/d1vyom/BreakLab/pulls) before starting. On an open, unassigned issue with the [`self-assign` label](https://github.com/d1vyom/BreakLab/labels/self-assign), post `/assign` on its own and wait for confirmation. For other issues, ask a maintainer. Once assigned, share the behavior you want to prove and how you will test it. For a new lesson, [propose a lab](https://github.com/d1vyom/BreakLab/issues/new?template=lab.yml) before building it.
 
-If you're contributing through [SWoC27](https://github.com/d1vyom/BreakLab/labels/SWoC27) or [woc-2027](https://github.com/d1vyom/BreakLab/labels/woc-2027), use your program's issue list and mention the program when you share your approach. You can claim up to three open BreakLab issues at a time across both programs. Manual assignments count toward that limit. Closing an issue or being unassigned frees a slot. If someone is already assigned or has opened a PR, pick another issue or ask a maintainer.
+If you're contributing through [SWoC27](https://github.com/d1vyom/BreakLab/labels/SWoC27) or [woc-2027](https://github.com/d1vyom/BreakLab/labels/woc-2027), use your program's issue list and mention the program when you share your approach. You can claim up to five open BreakLab issues at a time across both programs. Manual assignments count toward that limit. Closing an issue or being unassigned frees a slot. If someone is already assigned or has opened a PR, pick another issue or ask a maintainer.
 
 These are example scopes. Check availability on GitHub.
 
@@ -58,6 +58,46 @@ In your PR, link the job and include the commit, project, test name, failed
 expectation and local rerun result. Here the running status disappeared after
 the attempted Hint click. If the test passes locally, report that too and
 include the CI error instead of claiming a reproduction.
+
+### Inspect the Playwright trace
+
+On the failed Checks workflow run, open the run summary and find the
+Artifacts section. Choose the trace artifact matching the failing
+browser job:
+
+- `playwright-traces-chromium`
+- `playwright-traces-firefox`
+- `playwright-traces-webkit`
+
+Download and extract the artifact archive, then locate the
+`trace.zip` for the failing test. A browser artifact can contain traces
+for both its regular and `-dev` projects. Keep the inner trace ZIP intact.
+
+After installing the project dependencies, open the trace locally
+from the repository root:
+
+```sh
+npx playwright show-trace /path/to/trace.zip
+```
+
+Inspect the action timeline, DOM snapshots, and console output around
+the failed assertion. CI retains traces only for failed tests and
+uploads available traces when a browser job fails. Artifacts are kept
+for seven days. If the artifact is absent or expired, review the job
+logs and reproduce the failure locally. A setup or browser-launch
+failure can occur before any trace is recorded.
+
+Tracing is disabled locally by default. To capture a trace even if
+the local rerun passes, enable it explicitly, for example:
+
+```sh
+npm run test:e2e -- --project=webkit tests/cart.spec.ts:340 --trace on
+```
+
+Use the project and test location from the failing CI log (including
+the `-dev` suffix if present), on the failing commit. Find the generated
+`trace.zip` under `test-results/` and open it using the command above.
+Report the local result honestly if the failure does not reproduce.
 
 ## Author a lesson
 
@@ -288,7 +328,19 @@ The count field is optional. Add it when a bug repeats or drops results after th
 { "path": "results.length", "label": "Number of results", "format": "count" }
 ```
 
-Testers enter a whole number for it, including `0`. A blank answer means "no result" only for the `first` field.
+Testers enter a non-negative whole number for the count field.
+
+For example:
+
+| Expected `results` in the fixture | Number of results (Tester input) | First result (Tester input) |
+| --- | --- | --- |
+| `[]` | `0` | Leave blank |
+| `["cat #1"]` | `1` | `cat #1` |
+| `["cat #1", "cat #2"]` | `2` | `cat #1` |
+
+The `first` field observes only the first result, while the `count` field observes the total number of results. If a bug duplicates or drops a result after the first one, checking the count can catch it even when the first result remains correct.
+
+A blank answer means "no result" only for the `first` field. For the `count` field, enter `0` when no matches are expected.
 
 #### Checklist for receipt and search labs
 
@@ -355,6 +407,8 @@ npm run report -- coupon-boundary
 The command runs the same bounded QuickJS audit before printing the table. The list above the table shows the expected Reviewer verdict for each patch, taken from `approve` in `candidates.json`. Each cell shows `pass` or the first mismatching event, counted from 1. For example, `below` and `change` catch the `lower` patch at events 2 and 5. They share a pass/fail pattern even though the events differ. These groups are informational. A patch with `none` under distinguishing fixtures matches the reference on every fixture.
 
 An unknown ID, invalid lesson, reference mismatch or execution error stops the report with a nonzero exit status. All folders must parse during catalog discovery.
+
+To investigate a reference mismatch, run `npm run report -- coupon-boundary --details` with the affected lab ID. The error includes the first differing field, for example `discount: expected 5000, observed 0`. Each value is limited to 120 characters. A missing entry is shown as `missing`. The flag also works with `--json` and leaves successful reports unchanged.
 
 For scripts, pass `--json` (before or after the lab ID) after the same audit:
 

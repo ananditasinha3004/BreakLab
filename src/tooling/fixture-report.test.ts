@@ -25,12 +25,14 @@ twice    | pass     | pass      | pass    | pass
 invalid  | pass     | pass      | pass    | pass
 change   | pass     | pass      | fail: 5 | pass
 empty    | pass     | pass      | pass    | pass
+recovery | fail: 5  | pass      | pass    | pass
 
 Distinguishing fixtures (vs. reference):
 - lower: below, change
 - strict: none
 
 Informational (identical pass/fail patterns):
+- boundary and recovery share the same pattern across all variants.
 - below and change share the same pattern across all variants.
 - twice, invalid and empty share the same pattern across all variants.`;
   expect(await report(coupon.id)).toEqual({ status: 0, output: expected });
@@ -138,11 +140,30 @@ test.each([
 
 test("a reference mismatch stops the report at the first incorrect event", async () => {
   const lab = { ...coupon, reference: coupon.original };
-  const { status, output } = await report(lab.id, [lab]);
+  const location = "coupon-boundary/boundary/reference diverged at event 3";
+  expect(await report(lab.id, [lab])).toEqual({ status: 1, output: location });
+  // A table filter must not hide detailed failures in other fixtures.
+  expect(await report(lab.id, [lab], { fixture: "below", details: true })).toEqual({
+    status: 1,
+    output: location + " (discount: expected 5000, observed 0)",
+  });
+});
+
+test("detailed failures bound the first difference and mark missing entries", async () => {
+  const lab = structuredClone(catalog.find((l) => l.id === "stale-search")!);
+  lab.reference = `function step() {
+    return { query: "ca", latest: 1, pending: [{ id: 1, query: "ca" }],
+      results: ["x".repeat(120)] };
+  }`;
+  const { status, output } = await report(lab.id, [lab], {
+    format: "json",
+    details: true,
+  });
   expect(status).toBe(1);
-  expect(output).toContain(
-    "coupon-boundary/boundary/reference diverged at event 3",
-  );
+  expect(output).toContain("reverse/reference diverged at event 1");
+  expect(output).toContain("results.0: expected missing, observed ");
+  expect(output).toMatch(/x+…\)$/);
+  expect(output).not.toContain("x".repeat(120));
 });
 
 test("execution errors identify the fixture, patch and event", async () => {
@@ -265,12 +286,22 @@ test("json format returns structured lab, variant, and fixture outcomes", async 
           strict: "pass",
         },
       },
+      {
+        id: "recovery",
+        results: {
+          original: { failStep: 5 },
+          reference: "pass",
+          lower: "pass",
+          strict: "pass",
+        },
+      },
     ],
     distinguishingFixtures: {
       lower: ["below", "change"],
       strict: [],
     },
     identicalPatternGroups: [
+      ["boundary", "recovery"],
       ["below", "change"],
       ["twice", "invalid", "empty"],
     ],
@@ -288,6 +319,86 @@ test("json format audits before emitting and keeps failures out of stdout", asyn
   expect(() => JSON.parse(result.output)).toThrow();
 });
 
+test("a focused report prints one fixture and keeps the default output", async () => {
+  const whole = await report(coupon.id);
+  const focused = await report(coupon.id, undefined, { fixture: "below" });
+
+  expect(focused.status).toBe(0);
+  expect(focused.output).toContain(
+    "Fixture | original | reference | lower   | strict",
+  );
+  expect(focused.output).toMatch(/^below {3}\| pass +\| pass +\| fail: 2 \| pass$/m);
+  expect(focused.output).not.toContain("boundary | fail: 3");
+  expect(focused.output).toContain(
+    "- below and change share the same pattern across all variants.",
+  );
+  expect(focused.output).not.toContain("twice, invalid and empty");
+  expect(focused.output).toContain("- lower: below, change");
+  // The unfiltered report is untouched by the new option.
+  expect(whole.output).toContain("boundary | fail: 3");
+  expect(whole.output).toContain("twice, invalid and empty");
+});
+
+test("a focused json report carries one fixture", async () => {
+  const { status, output } = await report(coupon.id, undefined, {
+    format: "json",
+    fixture: "change",
+  });
+  expect(status).toBe(0);
+  const parsed = JSON.parse(output);
+  expect(parsed.fixtures.map(({ id }: { id: string }) => id)).toEqual(["change"]);
+  expect(parsed.distinguishingFixtures.lower).toEqual(["below", "change"]);
+  expect(parsed.identicalPatternGroups).toEqual([["below", "change"]]);
+});
+
+test("an unknown fixture ID is refused with the list of IDs", async () => {
+  const { status, output } = await report(coupon.id, undefined, {
+    fixture: "nope",
+  });
+  expect(status).toBe(1);
+  expect(output).toBe(
+    'Unknown fixture "nope". Choose from boundary, below, twice, invalid, change, empty, recovery.',
+  );
+});
+
+test("a focused report still fails when the rest of the lab does not audit", async () => {
+  const lab = structuredClone(coupon);
+  // Break a fixture the focused report does not print.
+  lab.candidates[0].source = lab.reference;
+  const { status, output } = await report(lab.id, [lab], { fixture: "empty" });
+  expect(status).toBe(1);
+  expect(output).toContain("did not reproduce the declared failure");
+});
+
+test("the CLI accepts --fixture in either position", () => {
+  const after = spawnSync(
+    process.execPath,
+    ["src/tooling/cli.ts", coupon.id, "--fixture", "below"],
+    { encoding: "utf8" },
+  );
+  expect(after.status).toBe(0);
+  expect(after.stderr).toBe("");
+  expect(after.stdout).toMatch(/^below {3}\| pass +\| pass +\| fail: 2 \| pass$/m);
+  expect(after.stdout).not.toContain("boundary | fail: 3");
+
+  const before = spawnSync(
+    process.execPath,
+    ["src/tooling/cli.ts", "--fixture=below", coupon.id],
+    { encoding: "utf8" },
+  );
+  expect(before.status).toBe(0);
+  expect(before.stdout).toBe(after.stdout);
+
+  const bad = spawnSync(
+    process.execPath,
+    ["src/tooling/cli.ts", coupon.id, "--fixture", "nope"],
+    { encoding: "utf8" },
+  );
+  expect(bad.status).toBe(1);
+  expect(bad.stdout).toBe("");
+  expect(bad.stderr).toContain('Unknown fixture "nope"');
+});
+
 test("the CLI supports --json in either position and rejects unknown flags", () => {
   const after = spawnSync(
     process.execPath,
@@ -300,7 +411,7 @@ test("the CLI supports --json in either position and rejects unknown flags", () 
 
   const before = spawnSync(
     process.execPath,
-    ["src/tooling/cli.ts", "--json", coupon.id],
+    ["src/tooling/cli.ts", "--details", "--json", coupon.id],
     { encoding: "utf8" },
   );
   expect(before.status).toBe(0);
