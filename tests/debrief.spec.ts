@@ -4,7 +4,7 @@ import type { Lab } from "../src/content";
 import type { Progress } from "../src/session";
 
 const cart = "/#/lab/vanishing-cart/";
-const cartManifest: Pick<Lab, "debrief"> = JSON.parse(
+const cartManifest: Pick<Lab, "debrief" | "revision"> = JSON.parse(
   readFileSync("labs/vanishing-cart/manifest.json", "utf8"),
 );
 const reference = readFileSync("labs/vanishing-cart/reference.js", "utf8");
@@ -426,7 +426,9 @@ test("the accepted test can be exported, and a failed replay says so", async ({
   const downloading = page.waitForEvent("download");
   await exportButton.click();
   const download = await downloading;
-  expect(download.suggestedFilename()).toBe("vanishing-cart-case.json");
+  expect(download.suggestedFilename()).toBe(
+    `vanishing-cart-r${cartManifest.revision}-case.json`,
+  );
   const data = JSON.parse(readFileSync(await download.path(), "utf8"));
   expect(Object.keys(data)).toEqual(["id", "actions", "expected"]);
   expect(data.expected).toHaveLength(data.actions.length);
