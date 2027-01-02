@@ -1,5 +1,6 @@
-import { catalog, decodeCatalog, type Lab } from "../content";
+import { catalog, decodeCatalog, same, type Lab } from "../content";
 import { audit } from "../grading";
+import type { Action } from "../runner/engine";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
@@ -19,12 +20,36 @@ function table(header: string[], rows: string[][]) {
   ];
 }
 
-type ReportFormat = "text" | "json";
+// Character references are decoded after GFM splits table rows/cells. Unlike
+// backslash-escaping pipes inside inline code, this also handles literal
+// backslashes, newlines and markup without creating Markdown structure.
+function escapeMarkdown(value: string) {
+  return value.replace(/[\r\n\t\\|&<>`*_[\]~!@#+]/g, (character) =>
+    `&#${character.charCodeAt(0)};`,
+  );
+}
+
+// List content also needs to protect leading indentation and list markers.
+function escapeMarkdownListItem(value: string) {
+  return escapeMarkdown(value).replace(
+    /^ *(?:-|\d{1,9}[.)])(?= )|^ +/,
+    (prefix) => prefix.replace(/[ .)-]/g, (character) => `&#${character.charCodeAt(0)};`),
+  );
+}
+
+export function markdownTable(header: string[], rows: string[][]) {
+  const line = (cells: string[]) => `| ${cells.map(escapeMarkdown).join(" | ")} |`;
+  return [line(header), line(header.map(() => "---")), ...rows.map(line)];
+}
+
+export type ReportFormat = "text" | "json" | "markdown";
 
 export interface ReportOptions {
   format?: ReportFormat;
   details?: boolean;
   fixture?: string;
+  controls?: boolean;
+  pairs?: boolean;
 }
 
 export interface FixtureReportJson {
@@ -37,6 +62,50 @@ export interface FixtureReportJson {
   }[];
   distinguishingFixtures: Record<string, string[]>;
   identicalPatternGroups: string[][];
+  /** Only with the controls option. */
+  unusedControls?: string[];
+  /** Only with the pairs option. */
+  uncoveredPairs?: ReturnType<typeof findUncoveredPairs>;
+}
+
+// A declared search button gets a fresh request ID on each press.
+function withoutId(action: Action): Action {
+  if (action.type !== "search") return action;
+  return { type: action.type, query: action.query };
+}
+
+function findUnusedControls(lab: Lab): string[] {
+  const used = lab.fixtures.flatMap(({ actions }) => actions.map(withoutId));
+  return lab.view.controls
+    .filter(({ action }) => !used.some((a) => same(a, withoutId(action))))
+    .map(({ label }) => label);
+}
+
+function findUncoveredPairs(lab: Lab) {
+  const limit = 20;
+  const controls = lab.view.controls;
+  const declared = controls.map(({ action }) => withoutId(action));
+  const seen = controls.map(() => new Set<number>());
+  for (const { actions } of lab.fixtures) {
+    let previous = -1;
+    for (const action of actions) {
+      const current = withoutId(action);
+      const index = declared.findIndex((candidate) => same(candidate, current));
+      if (previous >= 0 && index >= 0) seen[previous].add(index);
+      // An undeclared event (e.g. Deliver) also breaks adjacency.
+      previous = index;
+    }
+  }
+
+  const pairs: [string, string][] = [];
+  for (const [i, first] of controls.entries()) {
+    for (const [j, second] of controls.entries()) {
+      if (seen[i].has(j)) continue;
+      if (pairs.length === limit) return { pairs, limit, truncated: true };
+      pairs.push([first.label, second.label]);
+    }
+  }
+  return { pairs, limit, truncated: false };
 }
 
 function findUnreferencedJsFiles(lab: Lab, labsRoot = "labs"): string[] {
@@ -122,7 +191,8 @@ function formatJson(lab: Lab, only?: string): FixtureReportJson {
   };
 }
 
-function format(lab: Lab, only?: string) {
+function format(lab: Lab, only?: string, markdown = false) {
+  const escape = markdown ? escapeMarkdown : (value: string) => value;
   const { variants, fixtures, distinctions, identicalPatternGroups } =
     summarize(lab, only);
   const rows = fixtures.map(({ id, entries }) => [
@@ -134,23 +204,23 @@ function format(lab: Lab, only?: string) {
   const list = new Intl.ListFormat("en-GB");
   const notes = identicalPatternGroups.map(
     (ids) =>
-      `- ${list.format(ids)} share the same pattern across all variants.`,
+      `- ${list.format(ids.map(escape))} share the same pattern across all variants.`,
   );
 
   return [
-    `Lab: ${lab.id}`,
+    `Lab: ${escape(lab.id)}`,
     "",
     "Expected verdicts:",
     ...lab.candidates.map(
       ({ id, approve }) =>
-        `- ${id}: ${approve ? "Approve" : "Request changes"}`,
+        `- ${escape(id)}: ${approve ? "Approve" : "Request changes"}`,
     ),
     "",
-    ...table(["Fixture", ...variants], rows),
+    ...(markdown ? markdownTable : table)(["Fixture", ...variants], rows),
     "",
     "Distinguishing fixtures (vs. reference):",
     ...distinctions.map(
-      ({ patch, ids }) => `- ${patch}: ${ids.join(", ") || "none"}`,
+      ({ patch, ids }) => `- ${escape(patch)}: ${ids.map(escape).join(", ") || "none"}`,
     ),
     "",
     "Informational (identical pass/fail patterns):",
@@ -183,21 +253,56 @@ export async function report(
     // The audit proves every declared first mismatch and every reference pass,
     // for the whole lab even when the table shows one fixture.
     await audit(lab, { details: options.details });
+    const uncovered = options.pairs ? findUncoveredPairs(lab) : undefined;
     if (options.format === "json") {
       return {
         status: 0,
-        output: JSON.stringify(formatJson(lab, only), null, 2),
+        output: JSON.stringify(
+          {
+            ...formatJson(lab, only),
+            ...(uncovered ? { uncoveredPairs: uncovered } : {}),
+            ...(options.controls ? { unusedControls: findUnusedControls(lab) } : {}),
+          },
+          null,
+          2,
+        ),
       };
     }
+    const markdown = options.format === "markdown";
+    const unused = options.controls ? findUnusedControls(lab) : undefined;
+    const unusedSection = unused
+      ? [
+          "",
+          "",
+          "Informational (controls that no fixture uses):",
+          ...(unused.length
+            ? unused.map((label) => `- ${markdown ? escapeMarkdownListItem(label) : label}`)
+            : ["- none"]),
+        ].join("\n")
+      : "";
+    const pairLines = uncovered?.pairs.map(([first, second]) => {
+      const label = `${first} → ${second}`;
+      return `- ${markdown ? escapeMarkdownListItem(label) : label}`;
+    });
+    const pairSection = uncovered && pairLines
+      ? [
+          "",
+          ...(markdown ? [""] : []),
+          `Uncovered adjacent control pairs (limit ${uncovered.limit}):`,
+          ...(pairLines.length ? pairLines : ["- none"]),
+          ...(uncovered.truncated ? ["More pairs omitted."] : []),
+        ].join("\n")
+      : "";
     const unreferenced = findUnreferencedJsFiles(lab, labsRoot);
     const diagnostic = unreferenced.length
       ? [
           "",
+          ...(markdown ? [""] : []),
           "Unreferenced JavaScript files:",
-          ...unreferenced.map((file) => `- ${file}`),
+          ...unreferenced.map((file) => `- ${markdown ? escapeMarkdownListItem(file) : file}`),
         ].join("\n")
       : "";
-    return { status: 0, output: `${format(lab, only)}${diagnostic}` };
+    return { status: 0, output: `${format(lab, only, markdown)}${unusedSection}${pairSection}${diagnostic}` };
   } catch (error) {
     return {
       status: 1,

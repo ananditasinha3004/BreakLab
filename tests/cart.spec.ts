@@ -1015,6 +1015,55 @@ test("developer reports passed and total checks including learner case", async (
   expect(accepted.passed).toBe(accepted.total);
 });
 
+test("Restart simulation is disabled until the first event and after undoing it", async ({
+  page,
+}) => {
+  await page.goto(cart + "detective");
+  const restart = button(page, "Restart simulation");
+  await expect(restart).toBeDisabled();
+  await expect(restart).toHaveAccessibleDescription("Evidence · 0 events");
+  await button(page, "Add notebook").click();
+  await expect(restart).toBeEnabled();
+  await expect(restart).toHaveAccessibleDescription("Evidence · 1 event");
+  await button(page, "Undo last event").click();
+  await expect(restart).toBeDisabled();
+  await expect(restart).toHaveAccessibleDescription("Evidence · 0 events");
+});
+
+test("Restart simulation describes the current trace and clears it by keyboard", async ({
+  page,
+}) => {
+  await page.goto(cart + "detective");
+  await diagnoseCart(page);
+  await expect(page.getByText(/1 of 4 roles/)).toBeVisible();
+  const restart = button(page, "Restart simulation");
+  await expect(restart).toHaveAccessibleDescription("Evidence · 2 events");
+  await button(page, "Undo last event").press("Tab");
+  await expect(restart).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(restart).toBeDisabled();
+  await expect(restart).toHaveAccessibleDescription("Evidence · 0 events");
+  await expect(page.getByText(/0 of 4 roles/)).toBeVisible();
+});
+
+test("Restart simulation keeps the Developer draft and earned credit", async ({
+  page,
+}) => {
+  await page.goto(cart + "developer");
+  await button(page, "Plain text").click();
+  const draft = page.getByLabel("JavaScript draft");
+  await draft.fill(reference);
+  await button(page, "Run checks").click();
+  await expect(page.getByText(/1 of 4 roles/)).toBeVisible();
+  await button(page, "Add notebook").click();
+  const restart = button(page, "Restart simulation");
+  await expect(restart).toHaveAccessibleDescription("Evidence · 1 event");
+  await restart.press("Space");
+  await expect(restart).toBeDisabled();
+  await expect(draft).toHaveValue(reference);
+  await expect(page.getByText(/1 of 4 roles/)).toBeVisible();
+});
+
 test("simulation enforces the 20-event cap and recovers on restart", async ({
   page,
 }) => {
@@ -1104,6 +1153,8 @@ test("abandoned reveal dialog leaves the answer hidden and hiding preserves evid
     .poll(() => dismissedMessage)
     .toBe("Reveal the solution? This will not award credit.");
   await expect(reveal).toBeVisible();
+  await expect(reveal).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("region", { name: "Solution" })).toHaveCount(0);
   await expect(hide).toHaveCount(0);
   await expect(removed).toHaveCount(0);
   await expect(events).toHaveText(traceBefore);
@@ -1135,6 +1186,13 @@ test("abandoned reveal dialog leaves the answer hidden and hiding preserves evid
       .poll(() => acceptedMessage)
       .toBe("Reveal the solution? This will not award credit.");
     await expect(freshHide).toBeVisible();
+    await expect(freshHide).toHaveAttribute("aria-expanded", "true");
+    const solution = fresh.getByRole("region", { name: "Solution" });
+    await expect(solution).toBeVisible();
+    await expect(freshHide).toHaveAttribute(
+      "aria-controls",
+      (await solution.getAttribute("id"))!,
+    );
     await expect(
       fresh.getByText("Removed", { exact: true }).first(),
     ).toBeVisible();
@@ -1143,6 +1201,8 @@ test("abandoned reveal dialog leaves the answer hidden and hiding preserves evid
     await freshHide.focus();
     await fresh.keyboard.press("Enter");
     await expect(freshReveal).toBeVisible();
+    await expect(freshReveal).toHaveAttribute("aria-expanded", "false");
+    await expect(solution).toHaveCount(0);
     await expect(fresh.getByText("Removed", { exact: true })).toHaveCount(0);
     await expect(freshEvents).toHaveText(freshTrace);
     await expect(freshEvents.first()).toBeVisible();
@@ -1269,6 +1329,60 @@ test("normal storage keeps a completed lab across reload (control)", async ({
   await page.reload();
   await expect(page.getByText(/4 of 4 roles/)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("developer cannot continue saved steps after a draft edit until they are replayed", async ({
+  page,
+}) => {
+  const app = page.getByRole("region", { name: "Stationery shop" });
+  const badge = app.getByText(/^(Draft|Original)$/);
+  const quantity = app.getByText(/^Notebook quantity/).locator("b");
+  const evidenceItems = page
+    .getByRole("region", { name: /^Evidence/ })
+    .locator("ol > li");
+  const notice = app.getByText("Replay steps to restore the simulation for Original.");
+
+  await page.goto(cart + "developer");
+  await button(page, "Plain text").click();
+  const draft = page.getByLabel("JavaScript draft");
+  await draft.fill(reference);
+  await button(page, "Try draft").click();
+  await expect(quantity).toHaveText("2");
+  await expect(evidenceItems).toHaveCount(3);
+
+  await draft.fill(reference + "\n// changed");
+  await expect(notice).toBeVisible();
+  await expect(quantity).toHaveCount(0);
+  await expect(button(page, "Add notebook")).toHaveCount(0);
+  await expect(button(page, "Reload shop")).toHaveCount(0);
+
+  await button(page, "Replay steps").click();
+  await expect(quantity).toHaveText("0");
+  await expect(evidenceItems).toHaveCount(3);
+  await expect(button(page, "Add notebook")).toBeEnabled();
+  await button(page, "Try draft").click();
+  await expect(badge).toHaveText("Draft");
+  await expect(quantity).toHaveText("2");
+  await button(page, "Add notebook").click();
+  await expect(quantity).toHaveText("3");
+  await expect(evidenceItems).toHaveCount(4);
+
+  // A draft that cannot run keeps its message, and Original is still one click away.
+  await draft.fill("function step( {");
+  await expect(notice).toBeVisible();
+  await button(page, "Try draft").click();
+  await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(notice).toBeVisible();
+  await expect(button(page, "Add notebook")).toHaveCount(0);
+  await button(page, "Try original").click();
+  await expect(badge).toHaveText("Original");
+  await expect(quantity).toHaveText("1");
+  await expect(evidenceItems).toHaveCount(4);
+
+  // Editing the draft leaves a preview of Original alone.
+  await draft.fill(reference);
+  await expect(quantity).toHaveText("1");
+  await expect(button(page, "Add notebook")).toBeEnabled();
 });
 
 test("developer can switch the same trace between Draft and Original without losing progress", async ({

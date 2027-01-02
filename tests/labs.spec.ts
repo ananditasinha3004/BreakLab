@@ -53,6 +53,34 @@ async function failNextReplay(page: Page) {
   });
 }
 
+test("Detective keeps evidence and the selected event when undo replay fails", async ({
+  page,
+}) => {
+  await page.goto("/#/lab/" + coupon + "/detective");
+  const events = page.locator("#Evidence ol li b");
+  for (const [index, name] of ["₹500", "SAVE10", "Apply"].entries()) {
+    await button(page, name).click();
+    await expect(events).toHaveCount(index + 1);
+  }
+
+  const labels = ["1. ₹500", "2. SAVE10", "3. Apply"];
+  const selected = page.getByLabel("First unexpected event");
+  const retry = button(page, "Retry");
+  await expect(events).toHaveText(labels);
+  await selected.selectOption("3");
+
+  await failNextReplay(page);
+  await button(page, "Undo last event").click();
+  await expect(retry).toBeVisible();
+  await expect(events).toHaveText(labels);
+  await expect(selected).toHaveValue("3");
+
+  await retry.click();
+  await expect(events).toHaveText(labels.slice(0, -1));
+  await expect(selected).toHaveValue("");
+  await expect(retry).toHaveCount(0);
+});
+
 test("Reviewer recovers pending requests and delivery controls after replay fails", async ({
   page,
 }) => {
@@ -94,6 +122,33 @@ test("Reviewer retries the selected patch rather than the previous one", async (
   await expect(patch).toHaveValue("strict");
   await expect(page.locator("#Evidence li")).toContainText(["SAVE10", "Apply"]);
   await expect(page.getByText("Discount ₹0", { exact: true })).toBeVisible();
+});
+
+test("Reviewer verdict control describes the evidence each verdict needs", async ({
+  page,
+}) => {
+  await page.goto("/#/lab/" + coupon + "/reviewer");
+  const verdict = page.getByRole("combobox", { name: "Verdict", exact: true });
+  await expect(verdict).toHaveAccessibleDescription(
+    "Approve needs a passing full suite. Request changes needs a failing test case.",
+  );
+
+  // Missing evidence is still reported by the result, not by the control.
+  await page
+    .getByRole("combobox", { name: "Patch" })
+    .selectOption("strict");
+  await verdict.selectOption("approve");
+  await page.getByRole("combobox", { name: "Reason" }).selectOption("integer");
+  await button(page, "Submit review").click();
+  await expect(
+    page.getByText("Approval needs a passing full suite."),
+  ).toBeVisible();
+
+  await runEvidence(page);
+  await button(page, "Submit review").click();
+  await expect(
+    page.getByText("Your review matches the evidence."),
+  ).toBeVisible();
 });
 
 test("Coupon boundary Reviewer requires fresh evidence when switching back to a reviewed patch", async ({
@@ -362,6 +417,217 @@ test("Clear keeps the pending request deliverable and the empty result testable"
     }),
   ).toBeVisible();
   await expect(page.getByText("Leave blank for no result.")).toHaveCount(0);
+});
+
+test("snapshot controls announce the selected event when stepping by keyboard", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.goto("/#/lab/stale-search/detective");
+  const events = ["Search ca", "Search cat", "Deliver cat #2", "Deliver ca #1"];
+  for (const [index, action] of events.entries()) {
+    await button(page, action).click();
+    await expect(page.locator("#Evidence li")).toHaveCount(index + 1);
+  }
+
+  const controls = page.getByRole("group", { name: "Replay snapshot controls" });
+  const announcement = controls.locator('[aria-live="polite"]');
+  const previous = button(page, "Previous snapshot");
+  const next = button(page, "Next snapshot");
+  await previous.press("Enter");
+  await expect(announcement).toHaveText("Viewing step 3 of 4: Deliver cat #2");
+  await expect(announcement).toHaveAttribute("aria-atomic", "true");
+  await expect(previous).toBeFocused();
+  await previous.press("Space");
+  await expect(announcement).toHaveText("Viewing step 2 of 4: Search cat");
+  await page.keyboard.press("Tab");
+  await expect(next).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(announcement).toHaveText("Viewing step 3 of 4: Deliver cat #2");
+  await page.keyboard.press("Tab");
+  await expect(button(page, "Return to live")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(announcement).toHaveText("Live (step 4 of 4): Deliver ca #1");
+  await expect(next).toBeDisabled();
+});
+
+async function openOtherTab(page: Page) {
+  const other = await page.context().newPage();
+  await other.goto(page.url());
+  await expect(button(other, "Restart simulation")).toBeVisible();
+  await expect(button(page, "Reload changes")).toHaveCount(0);
+  return other;
+}
+
+test("Reload changes replays a pending search before delivery", async ({
+  page,
+  context,
+}) => {
+  // Opening a second tab shouldn't create a conflict just from its visit time.
+  await context.clock.setFixedTime(Date.now());
+  await page.goto("/#/lab/stale-search/detective");
+  const other = await openOtherTab(page);
+  await button(other, "Search ca").click();
+  const pending = "Pending requests ca #1";
+  await expect(other.getByText(pending, { exact: true })).toBeVisible();
+
+  // Give any accidental write-back a distinct timestamp.
+  await context.clock.setFixedTime(Date.now());
+  await button(page, "Reload changes").click();
+  await expect(page.getByText(pending, { exact: true })).toBeVisible();
+  await expect(page.locator("#Evidence li b")).toHaveText("1. Search ca");
+  await expect(button(other, "Reload changes")).toHaveCount(0);
+
+  await button(other, "Search cat").click();
+  await expect(button(page, "Reload changes")).toBeVisible();
+  const saved = await page.evaluate(() => ({ ...localStorage }));
+  await context.clock.setFixedTime(Date.now());
+  await button(page, "Reload changes").click();
+  await expect(
+    page.getByText("Pending requests ca #1, cat #2", { exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("#Evidence li b")).toHaveText([
+    "1. Search ca",
+    "2. Search cat",
+  ]);
+  expect(await page.evaluate(() => ({ ...localStorage }))).toEqual(saved);
+  await button(page, "Deliver cat #2").click();
+  await expect(page.getByText("Results cat #2", { exact: true })).toBeVisible();
+  await expect(page.getByText(pending, { exact: true })).toBeVisible();
+  await expect(page.locator("#Evidence li")).toHaveCount(3);
+});
+
+test("Reload changes replays a completed search without pending delivery controls", async ({
+  page,
+  context,
+}) => {
+  await context.clock.setFixedTime(Date.now());
+  await page.goto("/#/lab/stale-search/detective");
+  const other = await openOtherTab(page);
+  await button(other, "Search ca").click();
+  await button(other, "Deliver ca #1").click();
+  await expect(other.getByText("Results ca #1", { exact: true })).toBeVisible();
+  await expect(
+    other.getByText("Pending requests None", { exact: true }),
+  ).toBeVisible();
+  await expect(other.locator("#Evidence li")).toHaveCount(2);
+
+  const reload = button(page, "Reload changes");
+  await expect(reload).toBeVisible();
+  const saved = await page.evaluate(() => ({ ...localStorage }));
+  await context.clock.setFixedTime(Date.now());
+  await reload.click();
+
+  await expect(page.getByText("Results ca #1", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Pending requests None", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Evidence · 2 events" }),
+  ).toBeVisible();
+  await expect(page.locator("#Evidence li")).toHaveCount(2);
+  await expect(page.locator("#Evidence li b")).toHaveText([
+    "1. Search ca",
+    "2. Deliver ca #1",
+  ]);
+  await expect(page.getByRole("button", { name: /^Deliver / })).toHaveCount(0);
+  await expect(button(other, "Reload changes")).toHaveCount(0);
+  expect(await page.evaluate(() => ({ ...localStorage }))).toEqual(saved);
+});
+
+test("Reload changes hides delivery controls until a failed replay recovers", async ({
+  page,
+  context,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await context.clock.setFixedTime(Date.now());
+  await page.goto("/#/lab/stale-search/detective");
+  const other = await openOtherTab(page);
+  await button(other, "Search ca").click();
+  const reload = button(page, "Reload changes");
+  await expect(reload).toBeVisible();
+  const saved = await page.evaluate(() => ({ ...localStorage }));
+  await context.clock.setFixedTime(Date.now());
+  await failNextReplay(page);
+  await reload.press("Enter");
+
+  const replay = button(page, "Replay steps");
+  const deliver = button(page, "Deliver ca #1");
+  await expect(replay).toBeVisible();
+  const status = page.getByRole("status");
+  await expect(status).toHaveCount(1);
+  await expect(status).toContainText("The JavaScript interpreter could not start.");
+  await expect(deliver).toHaveCount(0);
+  await expect(page.getByText("Pending requests None")).toHaveCount(0);
+  await expect(page.locator("#Evidence li")).toHaveCount(0);
+  await replay.press("Enter");
+  await expect(page.getByText("Pending requests ca #1")).toBeVisible();
+  await expect(page.locator("#Evidence li b")).toHaveText("1. Search ca");
+  expect(await page.evaluate(() => ({ ...localStorage }))).toEqual(saved);
+  await deliver.press("Enter");
+  await expect(page.getByText("Results ca #1", { exact: true })).toBeVisible();
+});
+
+for (const choice of ["Reload changes", "Keep this tab"]) {
+  test(choice + " with an incoming empty trace", async ({ page, context }) => {
+    await context.clock.setFixedTime(Date.now());
+    await page.goto("/#/lab/stale-search/detective");
+    await button(page, "Search ca").click();
+    await expect(page.locator("#Evidence li")).toHaveCount(1);
+    const other = await openOtherTab(page);
+    await expect(other.locator("#Evidence li")).toHaveCount(1);
+    await button(other, "Restart simulation").click();
+    await expect(other.locator("#Evidence li")).toHaveCount(0);
+    await button(page, choice).click();
+
+    const keep = choice === "Keep this tab";
+    const pending = keep ? "ca #1" : "None";
+    await expect(page.getByText("Pending requests " + pending)).toBeVisible();
+    await expect(button(page, "Deliver ca #1")).toHaveCount(keep ? 1 : 0);
+    await expect(page.locator("#Evidence li")).toHaveCount(keep ? 1 : 0);
+  });
+}
+
+test("Reload changes replays the incoming Developer draft", async ({
+  page,
+  context,
+}) => {
+  await context.clock.setFixedTime(Date.now());
+  await page.goto("/#/lab/vanishing-cart/developer");
+  const other = await openOtherTab(page);
+  await button(other, "Plain text").click();
+  await other
+    .getByLabel("JavaScript draft")
+    .fill(readFileSync("labs/vanishing-cart/reference.js", "utf8"));
+  await button(other, "Try draft").click();
+  const quantity = (tab: Page) =>
+    tab.getByText(/^Notebook quantity/).locator("b");
+  await expect(quantity(other)).toHaveText("2");
+
+  await button(page, "Reload changes").click();
+  await expect(page.getByText("Draft", { exact: true })).toBeVisible();
+  await expect(quantity(page)).toHaveText("2");
+  await expect(page.locator("#Evidence")).toContainText("Reload shop");
+});
+
+test("Reload changes replays the incoming review patch", async ({
+  page,
+  context,
+}) => {
+  await context.clock.setFixedTime(Date.now());
+  await page.goto("/#/lab/coupon-boundary/reviewer");
+  const patch = page.getByRole("combobox", { name: "Patch" });
+  await patch.selectOption("strict");
+  const other = await openOtherTab(page);
+  await other.getByRole("combobox", { name: "Patch" }).selectOption("lower");
+  await button(other, "SAVE10").click();
+  await button(other, "Apply").click();
+  const discount = "Discount ₹49.9";
+  await expect(other.getByText(discount, { exact: true })).toBeVisible();
+
+  await button(page, "Reload changes").click();
+  await expect(patch).toHaveValue("lower");
+  await expect(page.getByText(discount, { exact: true })).toBeVisible();
 });
 
 for (const reset of ["Clear lab data", "Reload changes"]) {

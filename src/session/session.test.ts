@@ -5,7 +5,9 @@ import { cart } from "../content";
 import { execute } from "../runner/engine";
 import { diagnose, checkTest, suite, review, replay } from "../grading/roles";
 import {
+  key,
   load,
+  loadCheckpoint,
   save,
   editSource,
   useSavedProgress,
@@ -515,6 +517,52 @@ test("navigation flushes pending source before loading the new role", () => {
   expect(s.result.current.status).toBe("saved");
   s.unmount();
 });
+
+test("draft checkpoint isolates per revision, restores, respects size limit, and clears on reset", () => {
+  const nextRev = { ...cart, revision: cart.revision + 1 };
+  const s = renderHook(() => useSession(cart, "developer"));
+
+  // Save a bounded checkpoint before replacing draft.
+  act(() => s.result.current.saveCheckpoint("function step(s) { return s; }"));
+  expect(s.result.current.checkpoint).toBe("function step(s) { return s; }");
+  expect(loadCheckpoint(cart)).toBe("function step(s) { return s; }");
+  expect(loadCheckpoint(nextRev)).toBeNull();
+
+  // Oversized checkpoint is ignored without overwriting the valid snapshot.
+  act(() => s.result.current.saveCheckpoint("x".repeat(20000)));
+  expect(s.result.current.checkpoint).toBe("function step(s) { return s; }");
+
+  // Restore applies the checkpoint back to progress and removes the snapshot.
+  act(() => {
+    expect(s.result.current.restoreCheckpoint()).toBe(
+      "function step(s) { return s; }",
+    );
+  });
+  expect(s.result.current.progress.source).toBe(
+    "function step(s) { return s; }",
+  );
+  expect(s.result.current.checkpoint).toBeNull();
+
+  // Conflict reload captures the overwritten local draft into the checkpoint.
+  act(() => s.result.current.update({ source: "local draft" }));
+  save({ ...load(cart), source: "other tab draft", visited: Date.now() + 50 });
+  act(() =>
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: `breaklab:v1:${cart.id}:${cart.revision}`,
+      }),
+    ),
+  );
+  act(() => s.result.current.resolve("reload"));
+  expect(s.result.current.progress.source).toBe("other tab draft");
+  expect(s.result.current.checkpoint).toBe("local draft");
+
+  // Reset clears the checkpoint along with lab data.
+  act(() => s.result.current.reset());
+  expect(s.result.current.checkpoint).toBeNull();
+  expect(loadCheckpoint(cart)).toBeNull();
+  s.unmount();
+});
 test("partial review persists but only all candidates earn credit", () => {
   const lab = {
     ...cart,
@@ -785,4 +833,30 @@ test("swapping the scratch slot survives reload and keeps accepted evidence", ()
   expect(saved.accepted).toEqual(valid);
   expect(saved.earned.developer).toBe(true);
   expect(saved.earned.tester).toBe(true);
+});
+
+test("restoring a checkpoint leaves another lab's draft and credit unchanged", () => {
+  const other = { ...cart, id: cart.id + "-other" };
+  const untouched = {
+    ...load(other),
+    source: "other draft",
+    earned: { detective: true, tester: false, developer: true, reviewer: false },
+  };
+  save(untouched);
+  const stored = localStorage.getItem(key(other));
+  const s = renderHook(() => useSession(cart, "developer"));
+  const o = renderHook(() => useSession(other, "developer"));
+  act(() => s.result.current.saveCheckpoint("cart checkpoint"));
+  act(() => o.result.current.saveCheckpoint("other checkpoint"));
+  o.unmount();
+  const before = localStorage.getItem(key(other));
+  act(() => s.result.current.update({ source: "cart newer draft" }));
+  act(() => void s.result.current.restoreCheckpoint());
+  s.unmount();
+
+  expect(load(cart).source).toBe("cart checkpoint");
+  expect(localStorage.getItem(key(other))).toBe(before);
+  expect(load(other).source).toBe("other draft");
+  expect(load(other).earned).toEqual(JSON.parse(stored!).earned);
+  expect(loadCheckpoint(other)).toBe("other checkpoint");
 });

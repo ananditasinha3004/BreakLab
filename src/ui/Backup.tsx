@@ -2,13 +2,22 @@ import { useRef, useState } from "react";
 import type { Lab } from "../content";
 import { load, roles, type Progress } from "../session";
 import {
-  BACKUP_LIMIT_BYTES,
   createBackup,
+  fitsBackupLimit,
   hasProgress,
   readBackup,
   restoreBackup,
+  summarizeBackup,
   type BackupEntry,
 } from "../session/backup";
+import {
+  createBookmarkExport,
+  fitsBookmarkLimit,
+  mergeBookmarks,
+  previewBookmarkImport,
+  readBookmarkExport,
+  useBookmarks,
+} from "../session/bookmarks";
 import s from "./App.module.css";
 
 const labCount = (n: number) => n + (n === 1 ? " lab" : " labs");
@@ -29,6 +38,19 @@ function unavailable(e: BackupEntry) {
   return "Already the same in this browser.";
 }
 
+function BackupCounts({ entries }: { entries: BackupEntry[] }) {
+  const { usable, unavailable, matching } = summarizeBackup(entries);
+  return (
+    <p className={s.backupSummary}>
+      {labCount(usable)} can be restored, {labCount(unavailable)} cannot be
+      restored, and {labCount(matching)} {matching === 1 ? "is" : "are"} already
+      the same in this browser.
+      {unavailable > 0 &&
+        " The labs that cannot be restored are left out, and each one says why below."}
+    </p>
+  );
+}
+
 export function Backup({ labs }: { labs: Lab[] }) {
   const [skipped, setSkipped] = useState<string[]>([]);
   const [entries, setEntries] = useState<BackupEntry[]>();
@@ -44,9 +66,17 @@ export function Backup({ labs }: { labs: Lab[] }) {
     ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id];
 
   function download() {
-    const url = URL.createObjectURL(
-      new Blob([createBackup(selected)], { type: "application/json" }),
-    );
+    const backup = new Blob([createBackup(selected)], {
+      type: "application/json",
+    });
+    if (!fitsBackupLimit(backup)) {
+      setMessage("");
+      setError(
+        "This backup would be too large to open again, so nothing was downloaded. Select fewer labs, then save the others in a second backup.",
+      );
+      return;
+    }
+    const url = URL.createObjectURL(backup);
     const link = document.createElement("a");
     link.href = url;
     link.download = "breaklab-backup.json";
@@ -72,7 +102,7 @@ export function Backup({ labs }: { labs: Lab[] }) {
     setMessage("");
     setError("");
     try {
-      if (picked.size > BACKUP_LIMIT_BYTES)
+      if (!fitsBackupLimit(picked))
         throw new Error("The file is too large to be a BreakLab backup.");
       const text = await picked.text();
       if (turn !== opening.current) return;
@@ -85,6 +115,8 @@ export function Backup({ labs }: { labs: Lab[] }) {
       );
     } catch (e) {
       if (turn !== opening.current) return;
+      // Browsers report no change when the same file is picked again.
+      if (file.current) file.current.value = "";
       setError(
         (e instanceof Error ? e.message : String(e)) + " Nothing was changed.",
       );
@@ -133,6 +165,17 @@ export function Backup({ labs }: { labs: Lab[] }) {
       {saved.length ? (
         <fieldset>
           <legend>Labs to back up</legend>
+          <div className={s.actions}>
+            <button type="button" onClick={() => setSkipped([])}>
+              Select all
+            </button>
+            <button
+              type="button"
+              onClick={() => setSkipped(saved.map((lab) => lab.id))}
+            >
+              Deselect all
+            </button>
+          </div>
           {saved.map((lab) => (
             <label key={lab.id}>
               <input
@@ -171,6 +214,7 @@ export function Backup({ labs }: { labs: Lab[] }) {
       {entries && (
         <fieldset>
           <legend>Labs in this backup</legend>
+          <BackupCounts entries={entries} />
           {entries.map((e) =>
             "progress" in e && e.state !== "same" ? (
               <label key={e.lab.id}>
@@ -207,6 +251,153 @@ export function Backup({ labs }: { labs: Lab[] }) {
               onClick={() => {
                 setMessage("Closed the backup. Nothing was changed.");
                 setError("");
+                close();
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </fieldset>
+      )}
+    </section>
+  );
+}
+
+export function BookmarkBackup({ labs }: { labs: Lab[] }) {
+  const saved = useBookmarks();
+  const count = labs.filter((lab) => saved.includes(lab.id)).length;
+  const [preview, setPreview] =
+    useState<ReturnType<typeof readBookmarkExport>>();
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const file = useRef<HTMLInputElement>(null);
+  const opening = useRef(0);
+  const entries = previewBookmarkImport(preview?.bookmarks ?? [], labs, saved);
+  const additions = entries.filter((entry) => entry.state === "new");
+  const existing = entries.filter((entry) => entry.state === "existing");
+  const unavailable = entries.filter((entry) => entry.state === "unavailable");
+
+  function download() {
+    setError("");
+    setMessage("");
+    try {
+      const blob = new Blob([createBookmarkExport(labs, saved)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "breaklab-bookmarks.json";
+      link.click();
+      URL.revokeObjectURL(url);
+      setMessage("Bookmark list of " + labCount(count) + " created.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function open() {
+    const picked = file.current?.files?.[0];
+    if (!picked) return;
+    const turn = ++opening.current;
+    setPreview(undefined);
+    setMessage("");
+    setError("");
+    try {
+      if (!fitsBookmarkLimit(picked))
+        throw new Error("The bookmark file is too large.");
+      const text = await picked.text();
+      if (turn !== opening.current) return;
+      setPreview(readBookmarkExport(text));
+      setMessage("Opened bookmark list. Nothing has changed yet.");
+    } catch (e) {
+      if (turn !== opening.current) return;
+      if (file.current) file.current.value = "";
+      setError(
+        (e instanceof Error ? e.message : String(e)) + " Nothing was changed.",
+      );
+    }
+  }
+
+  function close() {
+    opening.current++;
+    setPreview(undefined);
+    if (file.current) file.current.value = "";
+    file.current?.focus();
+  }
+
+  function restore() {
+    const { added, result } = mergeBookmarks(preview?.bookmarks ?? [], labs);
+    setError("");
+    setMessage(
+      "Added " +
+        labCount(added) +
+        " to bookmarks." +
+        (result === "session-only"
+          ? " Browser storage is blocked or full, so the changes last only until you close this tab."
+          : ""),
+    );
+    close();
+  }
+
+  return (
+    <section className={s.backup} aria-labelledby="bookmark-backup-heading">
+      <h2 id="bookmark-backup-heading">Move your bookmarks</h2>
+      <p>
+        Download a bookmark list or add bookmarks from another browser. This is
+        separate from progress backups and never changes your drafts or grades.
+      </p>
+      <button type="button" onClick={download} disabled={!count}>
+        Download bookmarks ({count})
+      </button>
+      <label className={s.file}>
+        Open a bookmark list
+        <input
+          ref={file}
+          type="file"
+          accept=".json,application/json"
+          onChange={open}
+        />
+      </label>
+      <p role="status">{message}</p>
+      {error && (
+        <p role="alert" className={s.error}>
+          {error}
+        </p>
+      )}
+      {preview && (
+        <fieldset>
+          <legend>Bookmarks in this file</legend>
+          <p className={s.backupSummary}>
+            {labCount(additions.length)} to add, {labCount(existing.length)}{" "}
+            already bookmarked, {labCount(unavailable.length)} unavailable.{" "}
+            {preview.duplicates} duplicate{" "}
+            {preview.duplicates === 1 ? "ID" : "IDs"} ignored.
+          </p>
+          {entries.map((entry) => (
+            <p key={entry.id}>
+              {entry.title}
+              <small>
+                {entry.state === "new"
+                  ? "Will be added"
+                  : entry.state === "existing"
+                    ? "Already bookmarked"
+                    : "Lab unavailable; will not be imported"}
+              </small>
+            </p>
+          ))}
+          <div className={s.actions}>
+            <button
+              type="button"
+              onClick={restore}
+              disabled={!additions.length}
+            >
+              Add {labCount(additions.length)} to bookmarks
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMessage("Closed the bookmark list. Nothing was changed.");
                 close();
               }}
             >
